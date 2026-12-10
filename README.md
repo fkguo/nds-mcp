@@ -2,7 +2,7 @@
 
 Nuclear Data Services MCP server — offline SQLite-backed nuclear physics data for AI agents.
 
-Provides standard-mode tools covering atomic masses (AME2020), nuclear properties (NUBASE2020), charge radii (IAEA + laser spectroscopy), energy levels and gamma transitions (ENSDF), light nuclei resonance data (TUNL, A=4–20), bibliographic references, JENDL-5 decay/cross-section data, EXFOR experimental data, CODATA fundamental constants, update checks, plus discovery/query helpers (`nds_catalog`, `nds_schema`, `nds_query`).
+Provides standard-mode tools covering atomic masses (AME), nuclear properties (NUBASE), charge radii (IAEA + laser spectroscopy), energy levels and gamma transitions (ENSDF), light nuclei resonance data (TUNL, A=4–20), bibliographic references, JENDL-5 decay/cross-section data, EXFOR experimental data, CODATA fundamental constants, update checks, plus discovery/query helpers (`nds_catalog`, `nds_schema`, `nds_query`).
 
 ## Quick Start
 
@@ -30,7 +30,7 @@ Maintainer ingest support also includes `FENDL-3.2c` and `IRDFF-II` optional SQL
 
 | SQLite file | Default path | Download behavior | Includes |
 |-------------|--------------|-------------------|----------|
-| `nds.sqlite` | `~/.nds-mcp/nds.sqlite` | Auto-download on server startup *(required)* | AME2020 masses + reaction Q-values; NUBASE2020 nuclear properties; charge radii (IAEA + Li2021 laser spectroscopy); ENSDF (levels, gammas, decay feedings, references); TUNL light-nuclei resonance/level data (A=4–20); CODATA fundamental constants |
+| `nds.sqlite` | `~/.nds-mcp/nds.sqlite` | Auto-download on server startup *(required)* | AME masses + reaction Q-values; NUBASE nuclear properties; charge radii (IAEA + Li2021 laser spectroscopy); ENSDF (levels, gammas, decay feedings, references); TUNL light-nuclei resonance/level data (A=4–20); CODATA fundamental constants |
 | `jendl5.sqlite` *(optional)* | `~/.nds-mcp/jendl5.sqlite` | Auto-download on first call to JENDL-5 tools | JENDL-5 decay data + radiation spectra; JENDL-5 pointwise cross sections + ENDF-6 interpolation laws |
 | `exfor.sqlite` *(optional)* | `~/.nds-mcp/exfor.sqlite` | Auto-download on first call to EXFOR tools | EXFOR experimental data points (SIG/MACS/...) + per-entry metadata |
 | `fendl32c.sqlite` *(optional, maintainer ingest)* | `~/.nds-mcp/fendl32c.sqlite` | Built via `nds-mcp ingest --fendl` (status visible in `nds_info`) | FENDL-3.2c evaluated ENDF-6 data for transport applications (photo-atomic, neutron, proton, deuteron) + embedded upstream zip archives (raw ENDF retained for MF/MT beyond what is normalized into tables) |
@@ -42,8 +42,8 @@ You can always bring your own files by setting `NDS_DB_PATH` / `NDS_JENDL5_DB_PA
 
 - **MCP**: Model Context Protocol (the tool interface used by agents/LLMs).
 - **IAEA**: International Atomic Energy Agency (many upstream nuclear-data sources and portals).
-- **AME2020**: Atomic Mass Evaluation 2020 (atomic masses, separation energies, Q-values).
-- **NUBASE2020**: Nuclear properties/decay evaluation (half-lives, spins, decay modes, isomers).
+- **AME**: Atomic Mass Evaluation (atomic masses, separation energies, Q-values).
+- **NUBASE**: Nuclear properties/decay evaluation (half-lives, spins, decay modes, isomers).
 - **ENSDF**: Evaluated Nuclear Structure Data File (levels, gamma transitions, decay feedings).
 - **TUNL**: Triangle Universities Nuclear Laboratory (light nuclei level/resonance tables, A=4–20).
 - **JENDL-5**: Japanese Evaluated Nuclear Data Library v5 (evaluated nuclear data).
@@ -166,12 +166,25 @@ npx -y nds-mcp
 
 The server communicates over stdin/stdout (MCP protocol). Diagnostic messages go to stderr.
 
+## Selecting an Evaluation Edition
+
+Omit `version` to use the active edition. A dual-edition database defaults to AME2026 and NUBASE2026. A 2020-only database defaults to AME2020 and NUBASE2020. Pass a version explicitly when you need comparable results across installations or want to reproduce earlier work.
+
+| Tools | Accepted `version` values |
+|-------|---------------------------|
+| `nds_get_mass`, `nds_get_separation_energy`, `nds_get_q_value` | `AME2026`, `AME2020` |
+| `nds_get_decay`, `nds_find_nuclide`, `nds_search` | `NUBASE2026`, `NUBASE2020` |
+
+For example, call `nds_get_mass` with `{"Z": 82, "A": 208, "version": "AME2020"}` to read the AME2020 mass of Pb-208. Use `{"Z": 43, "A": 99, "version": "NUBASE2026"}` with `nds_get_decay` for the NUBASE2026 decay data of Tc-99 and its isomers. The results include their edition as `source`. A missing nuclide in the selected edition stays missing. Requesting an edition absent from the installed database returns an error.
+
+To try the 2026 editions with a source checkout, build a dual-edition database as described in [RUNBOOK.md](RUNBOOK.md#2-build-commands) and set `NDS_DB_PATH` to its absolute path. For structured queries, select the corresponding table shown below. Use `nds_info` to confirm the active edition and `nds_catalog` to discover installed editions.
+
 ## Data Sources
 
 | Source | Tables | Content |
 |--------|--------|---------|
-| AME2020 | `ame_masses`, `ame_reactions` | Mass excess, binding energy, separation energies, Q-values |
-| NUBASE2020 | `nubase` | Half-life, spin/parity, decay modes, isomers |
+| AME (active edition) | `ame_masses`, `ame_reactions` | Mass excess, binding energy, separation energies, Q-values |
+| NUBASE (active edition) | `nubase` | Half-life, spin/parity, decay modes, isomers |
 | IAEA (Angeli & Marinova 2013) | `charge_radii` | RMS charge radii |
 | Li et al. 2021 | `laser_radii`, `laser_radii_refs` | Laser spectroscopy charge radii with per-isotope references |
 | ENSDF | `ensdf_levels`, `ensdf_gammas`, `ensdf_decay_feedings`, `ensdf_datasets`, `ensdf_references` | Nuclear structure: levels, gamma transitions, decay feedings |
@@ -180,6 +193,12 @@ The server communicates over stdin/stdout (MCP protocol). Diagnostic messages go
 | JENDL-5 XS *(optional, `jendl5.sqlite`)* | `jendl5_xs_meta`, `jendl5_xs_points`, `jendl5_xs_interp` | Pointwise cross sections + ENDF-6 interpolation laws |
 | EXFOR *(optional, `exfor.sqlite`)* | `exfor_entries`, `exfor_points` | Experimental data points (SIG/MACS/...) |
 | CODATA 2022 | `codata_constants`, `codata_meta` | Fundamental constants (value/uncertainty/unit, exact/truncated flags) |
+
+A dual-edition database also stores AME2020 in `ame_masses_2020` and `ame_reactions_2020` and NUBASE2020 in `nubase_2020`.
+
+The 2026 evaluations were imported from the official AMDC ASCII files. Cite W. J. Huang, R. Chakma, M. Wang, F. G. Kondev and S. Naimi, *The AME2026 Atomic Mass Evaluation*, Chinese Physics C **50**, 120002 and 120003 (2026). [Part I](https://doi.org/10.1088/1674-1137/aebcec) · [Part II](https://doi.org/10.1088/1674-1137/aebceb)
+
+Cite F. G. Kondev, R. Chakma, W. J. Huang, M. Wang and S. Naimi, *The NUBASE2026 Evaluation of Fundamental Nuclear Physics Properties*, Chinese Physics C **50**, 120001 (2026). [NUBASE2026 paper](https://doi.org/10.1088/1674-1137/aebced)
 
 ## Masses, Thresholds, and Near-Threshold Resonances (Important)
 
@@ -202,11 +221,11 @@ The server communicates over stdin/stdout (MCP protocol). Diagnostic messages go
 | `nds_query` | Safe structured table query builder (filter/sort/paginate; no raw SQL). Enforces BLOB exclusion + `*_points` guardrails |
 | `nds_list_raw_archives` | List embedded upstream ENDF-6 zip archive metadata for FENDL/IRDFF (never returns BLOB payloads) |
 | `nds_check_update` | Check npm registry for newer `nds-mcp` version (read-only; no update performed) |
-| `nds_find_nuclide` | Find nuclides by element, Z, and/or A (NUBASE2020) |
-| `nds_get_mass` | Atomic mass data: mass excess, binding energy/A, atomic mass (AME2020) |
-| `nds_get_separation_energy` | Nucleon separation energies: Sn, Sp, S2n, S2p (AME2020) |
-| `nds_get_q_value` | Reaction Q-values: Qa, Q2bm, Qep, Qbn, etc. (AME2020) |
-| `nds_get_decay` | Decay info: half-life, spin/parity, decay modes (NUBASE2020) |
+| `nds_find_nuclide` | Find nuclides by element, Z, and/or A (NUBASE) |
+| `nds_get_mass` | Atomic mass data: mass excess, binding energy/A, atomic mass (AME) |
+| `nds_get_separation_energy` | Nucleon separation energies: Sn, Sp, S2n, S2p (AME) |
+| `nds_get_q_value` | Reaction Q-values: Qa, Q2bm, Qep, Qbn, etc. (AME) |
+| `nds_get_decay` | Decay info: half-life, spin/parity, decay modes (NUBASE) |
 | `nds_get_charge_radius` | Nuclear charge radii with cross-source comparison (`mode=best|all|compare`) |
 | `nds_search` | Search nuclides by property range (half-life, mass excess) |
 | `nds_query_levels` | Nuclear energy levels from ENSDF + TUNL (auto-merged for A ≤ 20, with `source` discriminator) |

@@ -3,12 +3,14 @@
  *
  * Usage:
  *   Full build:      tsx src/ingest/buildDb.ts --data-dir /path/to/raw/ --output /path/to/nds.sqlite
+ *   2026 update:     tsx src/ingest/buildDb.ts --base-db /path/to/nds2020.sqlite --data-dir /path/to/ame2026 --output /path/to/nds.sqlite
  *   ENSDF only:      tsx src/ingest/buildDb.ts --ensdf-only --db /path/to/nds.sqlite --ensdf-dir /path/to/ensdf/
  */
 
 import * as fs from 'fs';
 import * as path from 'path';
 import { execFileSync } from 'child_process';
+import { createHash, randomUUID } from 'crypto';
 import { parseAmeMasses, parseAmeRct1, parseAmeRct2 } from './parseAme.js';
 import { parseNubase } from './parseNubase.js';
 import { parseChargeRadii } from './parseRadii.js';
@@ -50,13 +52,9 @@ function sqlVal(v: number | null | boolean): string {
 
 // ── Base schema (AME + NUBASE + charge radii) ──────────────────────────────
 
-const BASE_SCHEMA_SQL = `
-CREATE TABLE IF NOT EXISTS nds_meta (
-  key TEXT PRIMARY KEY,
-  value TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS ame_masses (
+function evaluationSchema(suffix: '' | '_2020' = ''): string {
+  return `
+CREATE TABLE IF NOT EXISTS ame_masses${suffix} (
   Z INTEGER NOT NULL,
   A INTEGER NOT NULL,
   element TEXT NOT NULL,
@@ -72,7 +70,7 @@ CREATE TABLE IF NOT EXISTS ame_masses (
   PRIMARY KEY (Z, A)
 );
 
-CREATE TABLE IF NOT EXISTS ame_reactions (
+CREATE TABLE IF NOT EXISTS ame_reactions${suffix} (
   Z INTEGER NOT NULL,
   A INTEGER NOT NULL,
   element TEXT NOT NULL,
@@ -91,7 +89,7 @@ CREATE TABLE IF NOT EXISTS ame_reactions (
   PRIMARY KEY (Z, A)
 );
 
-CREATE TABLE IF NOT EXISTS nubase (
+CREATE TABLE IF NOT EXISTS nubase${suffix} (
   Z INTEGER NOT NULL,
   A INTEGER NOT NULL,
   element TEXT NOT NULL,
@@ -106,6 +104,15 @@ CREATE TABLE IF NOT EXISTS nubase (
   decay_modes TEXT,
   is_estimated INTEGER DEFAULT 0,
   PRIMARY KEY (Z, A, isomer_index)
+);
+
+`;
+}
+
+const BASE_SCHEMA_SQL = evaluationSchema() + `
+CREATE TABLE IF NOT EXISTS nds_meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS charge_radii (
@@ -297,12 +304,17 @@ const SCHEMA_SQL =
 
 // ── Indexes ─────────────────────────────────────────────────────────────────
 
-const BASE_INDEX_SQL = `
-CREATE INDEX IF NOT EXISTS idx_ame_masses_element ON ame_masses(element);
-CREATE INDEX IF NOT EXISTS idx_ame_reactions_element ON ame_reactions(element);
-CREATE INDEX IF NOT EXISTS idx_nubase_element ON nubase(element);
-CREATE INDEX IF NOT EXISTS idx_nubase_half_life ON nubase(half_life_seconds);
-CREATE INDEX IF NOT EXISTS idx_nubase_mass_excess ON nubase(mass_excess_keV);
+function evaluationIndexes(suffix: '' | '_2020' = ''): string {
+  return `
+CREATE INDEX IF NOT EXISTS idx_ame_masses_element${suffix} ON ame_masses${suffix}(element);
+CREATE INDEX IF NOT EXISTS idx_ame_reactions_element${suffix} ON ame_reactions${suffix}(element);
+CREATE INDEX IF NOT EXISTS idx_nubase_element${suffix} ON nubase${suffix}(element);
+CREATE INDEX IF NOT EXISTS idx_nubase_half_life${suffix} ON nubase${suffix}(half_life_seconds);
+CREATE INDEX IF NOT EXISTS idx_nubase_mass_excess${suffix} ON nubase${suffix}(mass_excess_keV);
+`;
+}
+
+const BASE_INDEX_SQL = evaluationIndexes() + `
 CREATE INDEX IF NOT EXISTS idx_charge_radii_element ON charge_radii(element);
 `;
 
@@ -346,7 +358,7 @@ function resolveCodataSource(dataDir: string): string {
 }
 
 function executeSql(dbPath: string, sql: string): void {
-  execFileSync('sqlite3', [dbPath], {
+  execFileSync('sqlite3', ['-bail', dbPath], {
     input: sql,
     stdio: ['pipe', 'ignore', 'pipe'],
   });
@@ -719,6 +731,121 @@ function ingestTunlLevels(dbPath: string, tunlDir: string): number {
   return totalRows;
 }
 
+const EVALUATION_FILES = {
+  2020: { mass: 'mass_1.mas20', rct1: 'rct1.mas20', rct2: 'rct2_1.mas20', nubase: 'nubase_4.mas20' },
+  2026: { mass: 'mass.mas26', rct1: 'rct1.mas26', rct2: 'rct2.mas26', nubase: 'nubase.mas26' },
+} as const;
+
+function ingestEvaluations(dbPath: string, dataDir: string, year: keyof typeof EVALUATION_FILES) {
+  const files = EVALUATION_FILES[year];
+  const metadata: Record<string, string | number> = {
+    ame_version: `AME${year}`,
+    nubase_version: `NUBASE${year}`,
+    ame_versions: year === 2026 ? 'AME2026,AME2020' : 'AME2020',
+    nubase_versions: year === 2026 ? 'NUBASE2026,NUBASE2020' : 'NUBASE2020',
+  };
+  const read = <Row>(file: string, parse: (content: string) => Row[]): Row[] => {
+    const source = path.join(dataDir, file);
+    const data = fs.readFileSync(source);
+    const rows = parse(data.toString('utf-8'));
+    if (!rows.length) throw new Error(`No evaluation records in ${source}`);
+    metadata[`${file}_sha256`] = createHash('sha256').update(data).digest('hex');
+    return rows;
+  };
+  const masses = read(files.mass, text => parseAmeMasses(text, year));
+  const rct1 = read(files.rct1, text => parseAmeRct1(text, year));
+  const rct2 = read(files.rct2, text => parseAmeRct2(text, year));
+  const nubase = read(files.nubase, parseNubase);
+
+  const insert = (table: string, values: Array<string | number | boolean | null | undefined>) =>
+    `INSERT INTO ${table} VALUES(${values.map(value => typeof value === 'string' ? sqlStr(value) : sqlVal(value ?? null)).join(',')});`;
+
+  const massInserts = masses.map(r => insert('ame_masses', [
+    r.Z, r.A, r.element, r.mass_excess_keV, r.mass_excess_unc_keV,
+    r.binding_energy_per_A_keV, r.binding_energy_per_A_unc_keV,
+    r.beta_decay_energy_keV, r.beta_decay_energy_unc_keV,
+    r.atomic_mass_micro_u, r.atomic_mass_unc_micro_u, r.is_estimated,
+  ]));
+  const key = (row: { Z: number; A: number }) => `${row.Z}_${row.A}`;
+  const rct1ByNuclide = new Map(rct1.map(row => [key(row), row]));
+  const rct2ByNuclide = new Map(rct2.map(row => [key(row), row]));
+  if (rct1ByNuclide.size !== rct1.length || rct2ByNuclide.size !== rct2.length) {
+    throw new Error(`Duplicate nuclide in AME${year} reaction tables`);
+  }
+  const reactionNuclides = new Map([...rct1, ...rct2].map(row => [key(row), row]));
+  const reactionInserts = Array.from(reactionNuclides, ([id, row]) => {
+    const r1 = rct1ByNuclide.get(id);
+    const r2 = rct2ByNuclide.get(id);
+    return insert('ame_reactions', [
+      row.Z, row.A, r1?.element ?? row.element,
+      r1?.S2n_keV, r1?.S2n_unc_keV, r1?.S2p_keV, r1?.S2p_unc_keV,
+      r1?.Qa_keV, r1?.Qa_unc_keV, r1?.Q2bm_keV, r1?.Q2bm_unc_keV,
+      r1?.Qep_keV, r1?.Qep_unc_keV, r1?.Qbn_keV, r1?.Qbn_unc_keV,
+      r2?.Sn_keV, r2?.Sn_unc_keV, r2?.Sp_keV, r2?.Sp_unc_keV,
+      r2?.Q4bm_keV, r2?.Q4bm_unc_keV, r2?.Qda_keV, r2?.Qda_unc_keV,
+      r2?.Qpa_keV, r2?.Qpa_unc_keV, r2?.Qna_keV, r2?.Qna_unc_keV,
+    ]);
+  });
+  const nubaseInserts = nubase.map(r => insert('nubase', [
+    r.Z, r.A, r.element, r.isomer_index, r.mass_excess_keV, r.mass_excess_unc_keV,
+    r.excitation_energy_keV, r.half_life, r.half_life_seconds, r.half_life_unc_seconds,
+    r.spin_parity, r.decay_modes, r.is_estimated,
+  ]));
+  Object.assign(metadata, {
+    ame_masses_count: masses.length,
+    ame_reactions_count: reactionNuclides.size,
+    nubase_count: nubase.length,
+  });
+  const metaInserts = Object.entries(metadata).map(([name, value]) =>
+    `INSERT OR REPLACE INTO nds_meta VALUES(${sqlStr(name)},${sqlStr(String(value))});`
+  );
+  executeSql(dbPath, [
+    'BEGIN;', ...massInserts, ...reactionInserts, ...nubaseInserts, ...metaInserts, 'COMMIT;',
+  ].join('\n'));
+  return { masses: masses.length, rct1: rct1.length, rct2: rct2.length, nubase: nubase.length };
+}
+
+function install2026Evaluations(dbPath: string, dataDir: string) {
+  const versions = execFileSync('sqlite3', ['-readonly', dbPath,
+    "SELECT value FROM nds_meta WHERE key IN ('ame_version','nubase_version') ORDER BY key;",
+  ], { encoding: 'utf-8' }).trim().split(/\r?\n/);
+  if (versions.join(',') !== 'AME2020,NUBASE2020') {
+    throw new Error('Expected a base database with AME2020 and NUBASE2020 as the active evaluations');
+  }
+
+  // The caller owns a temporary database. Copy the original rows before replacing the active data.
+  const tables = ['ame_masses', 'ame_reactions', 'nubase'];
+  executeSql(dbPath, [
+    'BEGIN;', evaluationSchema('_2020'),
+    ...tables.flatMap(table => [
+      `INSERT INTO ${table}_2020 SELECT * FROM ${table};`,
+      `INSERT INTO nds_meta VALUES('${table}_2020_count', (SELECT COUNT(*) FROM ${table}_2020));`,
+      `DELETE FROM ${table};`,
+    ]),
+    evaluationIndexes('_2020'),
+    `INSERT INTO nds_meta VALUES('evaluation_build_date', '${new Date().toISOString()}');`,
+    'COMMIT;',
+  ].join('\n'));
+  return ingestEvaluations(dbPath, dataDir, 2026);
+}
+
+export function upgradeEvaluations(baseDb: string, dataDir: string, outputPath: string) {
+  const source = fs.realpathSync(baseDb);
+  const output = path.resolve(outputPath);
+  if (source === output) throw new Error('Choose an output path separate from the base database');
+  fs.mkdirSync(path.dirname(output), { recursive: true });
+  const tmpPath = `${output}.tmp.${randomUUID()}`;
+  try {
+    // SQLite's backup includes committed WAL contents and preserves existing row IDs.
+    execFileSync('sqlite3', ['-readonly', '-bail', source, `.backup ${JSON.stringify(tmpPath)}`]);
+    const counts = install2026Evaluations(tmpPath, dataDir);
+    fs.renameSync(tmpPath, output);
+    return counts;
+  } finally {
+    fs.rmSync(tmpPath, { force: true });
+  }
+}
+
 export async function buildDatabase(dataDir: string, outputPath: string): Promise<{
   masses: number;
   rct1: number;
@@ -748,81 +875,14 @@ export async function buildDatabase(dataDir: string, outputPath: string): Promis
     // Create schema
     executeSql(tmpPath, SCHEMA_SQL);
 
-    // Parse all data files
-    const massContent = fs.readFileSync(path.join(dataDir, 'mass_1.mas20'), 'utf-8');
-    const masses = parseAmeMasses(massContent);
+    let evaluations = ingestEvaluations(tmpPath, dataDir, 2020);
+    if (Object.values(EVALUATION_FILES[2026]).some(file => fs.existsSync(path.join(dataDir, file)))) {
+      evaluations = install2026Evaluations(tmpPath, dataDir);
+    }
 
-    const rct1Content = fs.readFileSync(path.join(dataDir, 'rct1.mas20'), 'utf-8');
-    const rct1Rows = parseAmeRct1(rct1Content);
-
-    const rct2Content = fs.readFileSync(path.join(dataDir, 'rct2_1.mas20'), 'utf-8');
-    const rct2Rows = parseAmeRct2(rct2Content);
-
-    const nubaseContent = fs.readFileSync(path.join(dataDir, 'nubase_4.mas20'), 'utf-8');
-    const nubaseRows = parseNubase(nubaseContent);
-
-    let radiiCount = 0;
     const radiiPath = path.join(dataDir, 'charge_radii.csv');
-    let radiiRows: ReturnType<typeof parseChargeRadii> = [];
-    if (fs.existsSync(radiiPath)) {
-      const radiiContent = fs.readFileSync(radiiPath, 'utf-8');
-      radiiRows = parseChargeRadii(radiiContent);
-    }
-
-    // Insert data in batches
+    const radiiRows = fs.existsSync(radiiPath) ? parseChargeRadii(fs.readFileSync(radiiPath, 'utf-8')) : [];
     const BATCH_SIZE = 200;
-
-    // -- ame_masses --
-    for (let i = 0; i < masses.length; i += BATCH_SIZE) {
-      const batch = masses.slice(i, i + BATCH_SIZE);
-      const stmts = batch.map(r =>
-        `INSERT OR REPLACE INTO ame_masses VALUES(${r.Z},${r.A},'${sqlEscape(r.element)}',${sqlVal(r.mass_excess_keV)},${sqlVal(r.mass_excess_unc_keV)},${sqlVal(r.binding_energy_per_A_keV)},${sqlVal(r.binding_energy_per_A_unc_keV)},${sqlVal(r.beta_decay_energy_keV)},${sqlVal(r.beta_decay_energy_unc_keV)},${sqlVal(r.atomic_mass_micro_u)},${sqlVal(r.atomic_mass_unc_micro_u)},${sqlVal(r.is_estimated)});`
-      );
-      executeSql(tmpPath, `BEGIN;\n${stmts.join('\n')}\nCOMMIT;`);
-    }
-
-    // -- ame_reactions (merge rct1 + rct2) --
-    // Build rct2 lookup
-    const rct2Map = new Map<string, typeof rct2Rows[0]>();
-    for (const r of rct2Rows) {
-      rct2Map.set(`${r.Z}_${r.A}`, r);
-    }
-
-    // Union of all (Z,A) from rct1 and rct2
-    const reactionKeys = new Set<string>();
-    for (const r of rct1Rows) reactionKeys.add(`${r.Z}_${r.A}`);
-    for (const r of rct2Rows) reactionKeys.add(`${r.Z}_${r.A}`);
-
-    const rct1Map = new Map<string, typeof rct1Rows[0]>();
-    for (const r of rct1Rows) rct1Map.set(`${r.Z}_${r.A}`, r);
-
-    const reactionInserts: string[] = [];
-    for (const key of reactionKeys) {
-      const r1 = rct1Map.get(key);
-      const r2 = rct2Map.get(key);
-      const [zStr, aStr] = key.split('_');
-      const Z = parseInt(zStr!, 10);
-      const A = parseInt(aStr!, 10);
-      const element = r1?.element ?? r2?.element ?? '';
-
-      reactionInserts.push(
-        `INSERT OR REPLACE INTO ame_reactions VALUES(${Z},${A},'${sqlEscape(element)}',${sqlVal(r1?.S2n_keV ?? null)},${sqlVal(r1?.S2n_unc_keV ?? null)},${sqlVal(r1?.S2p_keV ?? null)},${sqlVal(r1?.S2p_unc_keV ?? null)},${sqlVal(r1?.Qa_keV ?? null)},${sqlVal(r1?.Qa_unc_keV ?? null)},${sqlVal(r1?.Q2bm_keV ?? null)},${sqlVal(r1?.Q2bm_unc_keV ?? null)},${sqlVal(r1?.Qep_keV ?? null)},${sqlVal(r1?.Qep_unc_keV ?? null)},${sqlVal(r1?.Qbn_keV ?? null)},${sqlVal(r1?.Qbn_unc_keV ?? null)},${sqlVal(r2?.Sn_keV ?? null)},${sqlVal(r2?.Sn_unc_keV ?? null)},${sqlVal(r2?.Sp_keV ?? null)},${sqlVal(r2?.Sp_unc_keV ?? null)},${sqlVal(r2?.Q4bm_keV ?? null)},${sqlVal(r2?.Q4bm_unc_keV ?? null)},${sqlVal(r2?.Qda_keV ?? null)},${sqlVal(r2?.Qda_unc_keV ?? null)},${sqlVal(r2?.Qpa_keV ?? null)},${sqlVal(r2?.Qpa_unc_keV ?? null)},${sqlVal(r2?.Qna_keV ?? null)},${sqlVal(r2?.Qna_unc_keV ?? null)});`
-      );
-    }
-
-    for (let i = 0; i < reactionInserts.length; i += BATCH_SIZE) {
-      const batch = reactionInserts.slice(i, i + BATCH_SIZE);
-      executeSql(tmpPath, `BEGIN;\n${batch.join('\n')}\nCOMMIT;`);
-    }
-
-    // -- nubase --
-    for (let i = 0; i < nubaseRows.length; i += BATCH_SIZE) {
-      const batch = nubaseRows.slice(i, i + BATCH_SIZE);
-      const stmts = batch.map(r =>
-        `INSERT OR REPLACE INTO nubase VALUES(${r.Z},${r.A},'${sqlEscape(r.element)}',${r.isomer_index},${sqlVal(r.mass_excess_keV)},${sqlVal(r.mass_excess_unc_keV)},${sqlVal(r.excitation_energy_keV)},'${sqlEscape(r.half_life)}',${sqlVal(r.half_life_seconds)},${sqlVal(r.half_life_unc_seconds)},'${sqlEscape(r.spin_parity)}','${sqlEscape(r.decay_modes)}',${sqlVal(r.is_estimated)});`
-      );
-      executeSql(tmpPath, `BEGIN;\n${stmts.join('\n')}\nCOMMIT;`);
-    }
 
     // -- charge_radii --
     for (let i = 0; i < radiiRows.length; i += BATCH_SIZE) {
@@ -832,7 +892,6 @@ export async function buildDatabase(dataDir: string, outputPath: string): Promis
       );
       executeSql(tmpPath, `BEGIN;\n${stmts.join('\n')}\nCOMMIT;`);
     }
-    radiiCount = radiiRows.length;
 
     // -- ENSDF --
     const ensdfCounts = ingestEnsdfFiles(tmpPath, path.join(dataDir, 'ensdf'));
@@ -854,14 +913,9 @@ export async function buildDatabase(dataDir: string, outputPath: string): Promis
     // Metadata
     const now = new Date().toISOString();
     executeSql(tmpPath, `
-      INSERT OR REPLACE INTO nds_meta VALUES('ame_version','AME2020');
-      INSERT OR REPLACE INTO nds_meta VALUES('nubase_version','NUBASE2020');
       INSERT OR REPLACE INTO nds_meta VALUES('radii_version','IAEA-2024');
       INSERT OR REPLACE INTO nds_meta VALUES('build_date','${now}');
-      INSERT OR REPLACE INTO nds_meta VALUES('ame_masses_count','${masses.length}');
-      INSERT OR REPLACE INTO nds_meta VALUES('ame_reactions_count','${reactionKeys.size}');
-      INSERT OR REPLACE INTO nds_meta VALUES('nubase_count','${nubaseRows.length}');
-      INSERT OR REPLACE INTO nds_meta VALUES('radii_count','${radiiCount}');
+      INSERT OR REPLACE INTO nds_meta VALUES('radii_count','${radiiRows.length}');
       INSERT OR REPLACE INTO nds_meta VALUES('ensdf_version','ENSDF-2024');
       INSERT OR REPLACE INTO nds_meta VALUES('ensdf_references_count','${ensdfCounts.references}');
       INSERT OR REPLACE INTO nds_meta VALUES('ensdf_datasets_count','${ensdfCounts.datasets}');
@@ -882,11 +936,8 @@ export async function buildDatabase(dataDir: string, outputPath: string): Promis
     fs.renameSync(tmpPath, outputPath);
 
     return {
-      masses: masses.length,
-      rct1: rct1Rows.length,
-      rct2: rct2Rows.length,
-      nubase: nubaseRows.length,
-      radii: radiiCount,
+      ...evaluations,
+      radii: radiiRows.length,
       laserRadii: laserCounts.rows,
       ensdf: ensdfCounts,
       tunl: tunlCount,
@@ -1018,6 +1069,7 @@ export function addTunlToDatabase(dbPath: string, tunlDir: string): number {
 if (process.argv[1] && (process.argv[1].endsWith('buildDb.ts') || process.argv[1].endsWith('buildDb.js'))) {
   const args = process.argv.slice(2);
   let dataDir = '';
+  let baseDb = '';
   let output = '';
   let ensdfOnly = false;
   let laserRadiiOnly = false;
@@ -1030,6 +1082,7 @@ if (process.argv[1] && (process.argv[1].endsWith('buildDb.ts') || process.argv[1
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--data-dir' && args[i + 1]) { dataDir = args[i + 1]!; i++; }
     else if (args[i] === '--output' && args[i + 1]) { output = args[i + 1]!; i++; }
+    else if (args[i] === '--base-db' && args[i + 1]) { baseDb = args[i + 1]!; i++; }
     else if (args[i] === '--ensdf-only') { ensdfOnly = true; }
     else if (args[i] === '--laser-radii-only') { laserRadiiOnly = true; }
     else if (args[i] === '--tunl-only') { tunlOnly = true; }
@@ -1069,9 +1122,16 @@ if (process.argv[1] && (process.argv[1].endsWith('buildDb.ts') || process.argv[1
     console.error(`ENSDF done: refs=${counts.references}, datasets=${counts.datasets}, levels=${counts.levels}, gammas=${counts.gammas}, feedings=${counts.feedings}`);
     const size = fs.statSync(db).size;
     console.error(`Database size: ${(size / 1024 / 1024).toFixed(1)} MB`);
+  } else if (baseDb) {
+    if (!dataDir || !output) {
+      console.error('Usage: buildDb --base-db <2020.sqlite> --data-dir <2026-files> --output <path>');
+      process.exit(1);
+    }
+    const counts = upgradeEvaluations(baseDb, dataDir, output);
+    console.error(`Wrote ${output} with AME2026/NUBASE2026 and the original 2020 tables: ${JSON.stringify(counts)}`);
   } else {
     if (!dataDir || !output) {
-      console.error('Usage: buildDb --data-dir <dir> --output <path>');
+      console.error('Usage: buildDb [--base-db <2020.sqlite>] --data-dir <dir> --output <path>');
       process.exit(1);
     }
     console.error(`Building NDS database from ${dataDir} → ${output}`);

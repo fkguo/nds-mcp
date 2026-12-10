@@ -273,3 +273,12 @@ Date: 2026-03-03
   - `echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | NDS_SIMPLE_JSONRPC_ONESHOT=1 node dist/index.js` -> exit `0`
   - `echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | NDS_SIMPLE_JSONRPC_ONESHOT=1 NDS_TOOL_MODE=full node dist/index.js` -> exit `0` (DDEP not listed)
   - `echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | NDS_SIMPLE_JSONRPC_ONESHOT=1 NDS_TOOL_MODE=full NDS_ENABLE_DDEP=1 node dist/index.js` -> exit `0` (DDEP listed)
+
+---
+
+# AME2026 and NUBASE2026 upstream verification
+
+- TypeScript lint and build passed. Vitest passed 175 tests with 49 fixture-dependent skips.
+- Rebuilt the candidate database from the upstream v0.2.0 SQLite and the four official AMDC 2026 inputs. The SQLite integrity and foreign-key checks passed.
+- Compared all 2026 records with the official text tables. The 2020 evaluation and other upstream data tables compared equal to the base, including row IDs.
+- Exercised a source build through the stdio MCP client against the dual-edition candidate. The legacy SQLite also returned its expected AME2020 value and reported AME2026 as unavailable.

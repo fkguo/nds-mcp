@@ -1,3 +1,13 @@
+# Task Plan: AME2026 and NUBASE2026
+
+- [x] Obtain the four 2026 evaluation files and verify the upstream database release used as the upgrade base.
+- [x] Import the new tables offline and retain the 2020 evaluation tables alongside them.
+- [x] Add per-query version selection and expose the edition in tool results and catalog.
+- [x] Compare SQLite output with all four official 2026 inputs, verify 2020 and other tables against upstream, and test both editions over MCP.
+- [x] Document how to reproduce the dual-edition database and publish the upstream data asset.
+
+---
+
 # Task Plan: Universal Query Phase 2 (Catalog + Raw Archives)
 
 Last updated: 2026-03-03
