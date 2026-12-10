@@ -3,7 +3,7 @@
 > Schema reference, data conventions, and caveats for `nds.sqlite` — the offline
 > nuclear data database used by `nds-mcp`.
 >
-> All statistics below reflect the build as of `build_date` in `nds_meta`.
+> An upgrade retains the original `build_date` and records the new evaluation import in `evaluation_build_date`.
 > Per-source timestamps (`ensdf_build_date`, `laser_radii_build_date`) are
 > recorded during incremental rebuilds; a full rebuild always sets `build_date`.
 > Exact row counts may change on rebuild against newer upstream snapshots.
@@ -12,6 +12,8 @@
 
 | Data source | Version | Rows | Description |
 |-------------|---------|------|-------------|
+| AME2026 | AME2026 | 3,723 masses + 3,723 reaction rows | Atomic Mass Evaluation 2026 (active) |
+| NUBASE2026 | NUBASE2026 | 6,151 (incl. isomers) | Nuclear properties and decay modes (active) |
 | AME2020 | AME2020 | 3,558 masses + 3,558 reaction Q-values | Atomic Mass Evaluation 2020 |
 | NUBASE2020 | NUBASE2020 | 5,843 (incl. isomers) | Nuclear properties & decay modes |
 | IAEA charge radii | IAEA-2024 | 957 | RMS nuclear charge radii |
@@ -20,7 +22,7 @@
 | TUNL | TUNL-2024 | 2,512 levels across 59 light nuclides | Light-nuclei energy levels (A=4–20): resonance widths, isospin, decay modes |
 | CODATA 2022 | CODATA-2022 | 355 constants | Recommended fundamental constants (value/uncertainty/unit, exact/truncated flags) |
 
-Database size: ~85 MB.
+The unversioned table names `ame_masses`, `ame_reactions` and `nubase` point to the active edition. In a dual-edition database, their `_2020` counterparts hold the 2020 data and use the same columns and primary keys. The row counts above use the v0.2.0 database as the upgrade base. An existing 2020-only database uses the unversioned tables for those editions.
 
 Coverage varies by source:
 
@@ -47,7 +49,7 @@ CODATA carries its own `codata_meta` table (provenance + upstream version snapsh
 | `key` | TEXT PK | Metadata key |
 | `value` | TEXT NOT NULL | Value string |
 
-Keys include `ame_version`, `nubase_version`, `ensdf_version`, `radii_version`,
+Keys include the active `ame_version` and `nubase_version`, installed `ame_versions` and `nubase_versions`, input SHA-256 values for the imported evaluation files, `ensdf_version`, `radii_version`,
 `laser_radii_version`, `build_date`, `ensdf_build_date`, and `*_count` entries for each table.
 
 ---
@@ -91,10 +93,9 @@ parameters).
 | `is_estimated` | INTEGER | — | 1 = extrapolated from systematics, 0 = experimental |
 
 **Caveats:**
-- 1,230 of 3,558 rows (34.6%) have `is_estimated = 1`. These are extrapolations
+- In the archived AME2020 table, 1,230 of 3,558 rows (34.6%) have `is_estimated = 1`. These are extrapolations
   from mass-surface systematics, not direct measurements.
-- All 3,558 rows have non-NULL `mass_excess_keV` (estimated values are included,
-  not omitted).
+- Both editions include extrapolated mass excesses.
 - Includes the free neutron: Z=0, A=1, element=`n`.
 - **`beta_decay_energy_keV` is Q(β⁻), defined as M_atom(Z,A) − M_atom(Z+1,A).**
   For beta-minus emitters this is positive. For proton-rich (EC/β⁺) nuclei,
@@ -139,23 +140,22 @@ Primary key: `(Z, A)`.
   the nuclide is unbound with respect to that emission; a negative Q-value means
   the reaction is endoergic. For example, `Qa_keV < 0` for light stable nuclei
   (alpha emission is endothermic) — do not filter these out as errors.
-- Some columns are NULL at the drip lines (e.g. `Sn_keV` NULL for 118 proton-rich
-  nuclides where the value is undefined or not evaluable).
+- The reaction table stores the numeric value and uncertainty. Consult the official reaction files for the individual extrapolation marks (`#`).
 
 ---
 
-### `nubase` — Nuclear Properties (NUBASE2020)
+### `nubase` — Nuclear Properties
 
 Primary key: `(Z, A, isomer_index)`.
 
 | Column | Type | Unit | Description |
 |--------|------|------|-------------|
 | `Z`, `A`, `element` | — | — | Same conventions as AME |
-| `isomer_index` | INTEGER | — | 0 = ground state, 1–9 = isomers |
+| `isomer_index` | INTEGER | — | 0 = ground state. Positive indices identify isomers, additional levels, resonances or isobaric analog states as defined by NUBASE |
 | `mass_excess_keV` | REAL | keV | Mass excess |
 | `mass_excess_unc_keV` | REAL | keV | Uncertainty |
-| `excitation_energy_keV` | REAL | keV | Isomer excitation energy (0 for ground state) |
-| `half_life` | TEXT | — | Raw string: `"12.32 Y"`, `"stable"`, `"unknown"`, etc. |
+| `excitation_energy_keV` | REAL | keV | Excitation energy, NULL if blank in the source |
+| `half_life` | TEXT | — | Display string: `"12.32 y"`, `"stable"`, `"unknown"`, etc. |
 | `half_life_seconds` | REAL | s | Parsed numeric half-life; NULL if unparseable or stable |
 | `half_life_unc_seconds` | REAL | s | Uncertainty |
 | `spin_parity` | TEXT | — | Raw J^pi string (see spin_parity conventions below) |
@@ -167,13 +167,12 @@ Primary key: `(Z, A, isomer_index)`.
   indicate whether spin_parity, half_life, or decay_modes are estimated. Those
   fields have their own uncertainty markers (`*`, `#` suffixes for spin_parity;
   `#` suffix in decay_modes values).
-- 24% of rows have `is_estimated = 1`.
-- Maximum `isomer_index` is 9 (Ta-177 has isomers up to index 9).
+- In NUBASE2026, 1,438 of 6,151 rows have `is_estimated = 1`.
 - `half_life` special values that do NOT convert to `half_life_seconds`:
-  - `"stable"` (254 nuclides) — NULL in `half_life_seconds`
-  - `"unknown"` (341) — NULL
-  - `"p-unst"` (3) — proton-unstable, no measurable lifetime, NULL
-  - Strings with `>` or `<` prefixes (94 total) — lower/upper bounds, NULL
+  - `"stable"` — NULL in `half_life_seconds`
+  - `"unknown"` — NULL
+  - `"p-unst"` — proton-unstable, no measurable lifetime, NULL
+  - Strings with `>` or `<` prefixes — lower/upper bounds, NULL
 - `spin_parity` embeds extra annotations:
   - `*` suffix (1,063 cases): value from systematics, not measured
   - `#` suffix (966 cases): value from Hartree-Fock-Bogolyubov calculations
@@ -918,12 +917,11 @@ difference: ENSDF uses uppercase `STABLE`, NUBASE uses lowercase `stable`.**
 
 ### 6. Estimated vs. measured data (AME/NUBASE)
 
-AME: 34.6% of masses are extrapolated (`is_estimated = 1`). This flag applies to
-mass excess and related mass quantities only.
-NUBASE: 24% of entries have `is_estimated = 1`, applying to mass/excitation fields.
+AME2026 flags 1,301 of 3,723 rows as extrapolated in one or more mass-table fields.
+NUBASE2026 flags 1,438 of 6,151 rows for mass or excitation energy extrapolations.
 Spin/parity and decay mode estimation is marked separately (`*`, `#` suffixes).
 
-For precision-critical calculations, always filter:
+To select AME rows without extrapolation marks:
 ```sql
 SELECT * FROM ame_masses WHERE is_estimated = 0;
 ```

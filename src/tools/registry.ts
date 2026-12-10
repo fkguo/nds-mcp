@@ -3,7 +3,8 @@ import { zodToMcpInputSchema } from './mcpSchema.js';
 import { getFileMetadata, getMainDbStatus, requireNdsDbPathFromEnv } from '../db/ndsDb.js';
 import { getMass } from '../db/masses.js';
 import { getSeparationEnergy, getQValue } from '../db/reactions.js';
-import { getDecay, findNuclidesByElement, findNuclideByZA, findNuclidesByA, searchNuclides } from '../db/nubase.js';
+import { getDecay, findNuclidesByZ, findNuclideByZA, findNuclidesByA, searchNuclides } from '../db/nubase.js';
+import { AME_VERSIONS, NUBASE_VERSIONS, listEvaluationEditions } from '../db/evaluationVersions.js';
 import { getChargeRadius } from '../db/chargeRadii.js';
 import { queryAllLevels } from '../db/levels.js';
 import { queryGammas } from '../db/gammas.js';
@@ -185,10 +186,14 @@ const NdsQuerySchema = z.object({
   offset: z.number().int().min(0).optional().default(0),
 });
 
+const AmeVersionSchema = z.enum(AME_VERSIONS).optional().describe('AME edition (defaults to the current edition in the installed database)');
+const NubaseVersionSchema = z.enum(NUBASE_VERSIONS).optional().describe('NUBASE edition (defaults to the current edition in the installed database)');
+
 const NdsFindNuclideSchema = z.object({
   element: z.string().min(1).optional().describe('Element symbol (e.g. "He", "U", "Pb")'),
   Z: z.number().int().min(0).optional().describe('Atomic number'),
   A: z.number().int().min(1).optional().describe('Mass number'),
+  version: NubaseVersionSchema,
 }).refine(
   v => v.element !== undefined || v.Z !== undefined || v.A !== undefined,
   { message: 'At least one of element, Z, or A must be provided' }
@@ -197,23 +202,27 @@ const NdsFindNuclideSchema = z.object({
 const NdsGetMassSchema = z.object({
   Z: z.number().int().min(0).describe('Atomic number'),
   A: z.number().int().min(1).describe('Mass number'),
+  version: AmeVersionSchema,
 });
 
 const NdsGetSeparationEnergySchema = z.object({
   Z: z.number().int().min(0).describe('Atomic number'),
   A: z.number().int().min(1).describe('Mass number'),
   type: z.enum(['Sn', 'Sp', 'S2n', 'S2p']).optional().describe('Separation energy type (omit for all)'),
+  version: AmeVersionSchema,
 });
 
 const NdsGetQValueSchema = z.object({
   Z: z.number().int().min(0).describe('Atomic number'),
   A: z.number().int().min(1).describe('Mass number'),
   type: z.enum(['Qa', 'Q2bm', 'Qep', 'Qbn', 'Q4bm', 'Qda', 'Qpa', 'Qna']).optional().describe('Q-value type (omit for all)'),
+  version: AmeVersionSchema,
 });
 
 const NdsGetDecaySchema = z.object({
   Z: z.number().int().min(0).describe('Atomic number'),
   A: z.number().int().min(1).describe('Mass number'),
+  version: NubaseVersionSchema,
 });
 
 const NdsGetChargeRadiusSchema = z.object({
@@ -230,6 +239,7 @@ const NdsSearchSchema = z.object({
   Z_min: z.number().int().min(0).optional().describe('Minimum atomic number'),
   Z_max: z.number().int().min(0).optional().describe('Maximum atomic number'),
   limit: z.number().int().min(1).max(200).optional().default(50).describe('Maximum results'),
+  version: NubaseVersionSchema,
 }).refine(
   v => v.min !== undefined || v.max !== undefined,
   { message: 'At least one of min or max must be provided' }
@@ -395,6 +405,26 @@ async function loadKeyValueMeta(dbPath: string, tableName: string): Promise<Reco
   }
 }
 
+function evaluationCatalogFields(
+  editions: ReadonlyArray<{ table: string; version: string }>,
+  tool: string,
+  args: { Z: number; A: number; type?: string },
+) {
+  return {
+    default_version: editions[0]?.version ?? null,
+    available_versions: editions.map(({ version }) => version),
+    primary_tables: editions.map(({ table }) => table),
+    example_calls: [
+      { tool, args },
+      ...editions.slice(1).map(({ version }) => ({ tool, args: { ...args, version } })),
+      ...editions.map(({ table }) => ({
+        tool: NDS_QUERY,
+        args: { library: 'nds', table, where: { eq: { Z: args.Z, A: args.A } }, limit: 5 },
+      })),
+    ],
+  };
+}
+
 // ── Tool Specs ────────────────────────────────────────────────────────────
 
 export const TOOL_SPECS: ToolSpec[] = [
@@ -463,6 +493,7 @@ export const TOOL_SPECS: ToolSpec[] = [
       const irdffDb = getIrdffDbStatus();
       const jendl5Db = getJendl5DbStatus();
       const exforDb = getExforDbStatus();
+      const editions = await listEvaluationEditions(mainDb.path);
 
       const libraries: Record<string, unknown> = {
         nds: {
@@ -493,50 +524,37 @@ export const TOOL_SPECS: ToolSpec[] = [
           quantity_id: 'atomic_mass',
           category: 'masses',
           entity_kind: 'nuclide',
-          description: 'Atomic masses, mass excess, binding energy per nucleon (AME2020).',
+          description: 'AME atomic masses, mass excess, binding energy per nucleon.',
           source_libraries: ['nds'],
-          primary_tables: ['ame_masses'],
           recommended_tools: ['nds_get_mass'],
-          example_calls: [
-            { tool: 'nds_get_mass', args: { Z: 82, A: 208 } },
-            { tool: 'nds_query', args: { library: 'nds', table: 'ame_masses', where: { eq: { Z: 82, A: 208 } }, limit: 5 } },
-          ],
+          ...evaluationCatalogFields(editions.ame_masses, NDS_GET_MASS, { Z: 82, A: 208 }),
         },
         {
           quantity_id: 'separation_energies',
           category: 'masses',
           entity_kind: 'nuclide',
-          description: 'Nucleon separation energies Sn/Sp/S2n/S2p (AME2020).',
+          description: 'AME nucleon separation energies Sn/Sp/S2n/S2p.',
           source_libraries: ['nds'],
-          primary_tables: ['ame_reactions'],
           recommended_tools: ['nds_get_separation_energy'],
-          example_calls: [
-            { tool: 'nds_get_separation_energy', args: { Z: 82, A: 208, type: 'S2n' } },
-          ],
+          ...evaluationCatalogFields(editions.ame_reactions, NDS_GET_SEPARATION_ENERGY, { Z: 82, A: 208, type: 'S2n' }),
         },
         {
           quantity_id: 'reaction_q_values',
           category: 'masses',
           entity_kind: 'nuclide',
-          description: 'Reaction Q-values (AME2020), e.g. Qa, Q2bm, Qep, Qbn.',
+          description: 'AME reaction Q-values, e.g. Qa, Q2bm, Qep, Qbn.',
           source_libraries: ['nds'],
-          primary_tables: ['ame_reactions'],
           recommended_tools: ['nds_get_q_value'],
-          example_calls: [
-            { tool: 'nds_get_q_value', args: { Z: 82, A: 208, type: 'Qa' } },
-          ],
+          ...evaluationCatalogFields(editions.ame_reactions, NDS_GET_Q_VALUE, { Z: 82, A: 208, type: 'Qa' }),
         },
         {
           quantity_id: 'nuclide_decay_properties',
           category: 'decay',
           entity_kind: 'nuclide',
-          description: 'Half-life, spin/parity, decay modes, isomers (NUBASE2020).',
+          description: 'NUBASE half-life, spin/parity, decay modes, isomers.',
           source_libraries: ['nds'],
-          primary_tables: ['nubase'],
           recommended_tools: ['nds_get_decay', 'nds_find_nuclide', 'nds_search'],
-          example_calls: [
-            { tool: 'nds_get_decay', args: { Z: 82, A: 208 } },
-          ],
+          ...evaluationCatalogFields(editions.nubase, NDS_GET_DECAY, { Z: 82, A: 208 }),
         },
         {
           quantity_id: 'charge_radii',
@@ -1042,12 +1060,12 @@ export const TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: NDS_FIND_NUCLIDE,
-    description: 'Find nuclides by element symbol, Z (atomic number), and/or A (mass number). Returns basic properties from NUBASE2020.',
+    description: 'Find nuclides by element symbol, Z (atomic number), and/or A (mass number). Select NUBASE2026 or NUBASE2020 with version.',
     exposure: 'standard',
     zodSchema: NdsFindNuclideSchema,
     handler: async (params) => {
       const dbPath = requireNdsDbPathFromEnv();
-      const { element, Z, A } = params;
+      const { element, Z, A, version } = params;
 
       // Resolve element to Z if provided
       let resolvedZ: number | undefined;
@@ -1065,22 +1083,17 @@ export const TOOL_SPECS: ToolSpec[] = [
       const effectiveZ = resolvedZ ?? Z;
 
       if (effectiveZ !== undefined && A !== undefined) {
-        return findNuclideByZA(dbPath, effectiveZ, A);
+        return findNuclideByZA(dbPath, effectiveZ, A, version);
       }
 
       if (effectiveZ !== undefined) {
-        // Find element symbol from DB for querying by canonical name
-        const rows = await sqlite3JsonQuery(
-          dbPath,
-          `SELECT DISTINCT element FROM nubase WHERE Z=${effectiveZ} LIMIT 1`
-        );
+        const rows = await findNuclidesByZ(dbPath, effectiveZ, version);
         if (rows.length === 0) throw notFound(`No nuclides found for Z=${effectiveZ}`);
-        const el = (rows[0] as { element: string }).element;
-        return findNuclidesByElement(dbPath, el);
+        return rows;
       }
 
       if (A !== undefined) {
-        return findNuclidesByA(dbPath, A);
+        return findNuclidesByA(dbPath, A, version);
       }
 
       return [];
@@ -1088,48 +1101,48 @@ export const TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: NDS_GET_MASS,
-    description: 'Get atomic mass data for a nuclide (Z, A) from AME2020: mass excess, binding energy/A, beta-decay energy, atomic mass.',
+    description: 'Get AME atomic mass, mass excess, binding energy/A and beta-decay energy for a nuclide. Select AME2026 or AME2020 with version.',
     exposure: 'standard',
     zodSchema: NdsGetMassSchema,
     handler: async (params) => {
       const dbPath = requireNdsDbPathFromEnv();
-      const result = await getMass(dbPath, params.Z, params.A);
+      const result = await getMass(dbPath, params.Z, params.A, params.version);
       if (!result) throw notFound(`No mass data for Z=${params.Z}, A=${params.A}`);
       return result;
     },
   },
   {
     name: NDS_GET_SEPARATION_ENERGY,
-    description: 'Get nucleon separation energies from AME2020: Sn, Sp, S2n, S2p.',
+    description: 'Get AME nucleon separation energies Sn, Sp, S2n, S2p. Select AME2026 or AME2020 with version.',
     exposure: 'standard',
     zodSchema: NdsGetSeparationEnergySchema,
     handler: async (params) => {
       const dbPath = requireNdsDbPathFromEnv();
-      const result = await getSeparationEnergy(dbPath, params.Z, params.A, params.type);
+      const result = await getSeparationEnergy(dbPath, params.Z, params.A, params.type, params.version);
       if (!result) throw notFound(`No separation energy data for Z=${params.Z}, A=${params.A}`);
       return result;
     },
   },
   {
     name: NDS_GET_Q_VALUE,
-    description: 'Get Q-values from AME2020: Qα, Q(2β⁻), Q(εp), Q(β⁻n), Q(4β⁻), Q(d,α), Q(p,α), Q(n,α).',
+    description: 'Get AME Q-values Qα, Q(2β⁻), Q(εp), Q(β⁻n), Q(4β⁻), Q(d,α), Q(p,α), Q(n,α). Select AME2026 or AME2020 with version.',
     exposure: 'standard',
     zodSchema: NdsGetQValueSchema,
     handler: async (params) => {
       const dbPath = requireNdsDbPathFromEnv();
-      const result = await getQValue(dbPath, params.Z, params.A, params.type);
+      const result = await getQValue(dbPath, params.Z, params.A, params.type, params.version);
       if (!result) throw notFound(`No Q-value data for Z=${params.Z}, A=${params.A}`);
       return result;
     },
   },
   {
     name: NDS_GET_DECAY,
-    description: 'Get decay information from NUBASE2020: half-life, spin/parity, decay modes with branching ratios, isomers.',
+    description: 'Get NUBASE half-life, spin/parity, decay modes with branching ratios and isomers. Select NUBASE2026 or NUBASE2020 with version.',
     exposure: 'standard',
     zodSchema: NdsGetDecaySchema,
     handler: async (params) => {
       const dbPath = requireNdsDbPathFromEnv();
-      const results = await getDecay(dbPath, params.Z, params.A);
+      const results = await getDecay(dbPath, params.Z, params.A, params.version);
       if (results.length === 0) throw notFound(`No decay data for Z=${params.Z}, A=${params.A}`);
       return results;
     },
@@ -1153,12 +1166,12 @@ export const TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: NDS_SEARCH,
-    description: 'Search nuclides by property range (half_life_seconds, mass_excess_keV). Returns ground-state nuclides matching criteria.',
+    description: 'Search NUBASE ground-state nuclides by half_life_seconds or mass_excess_keV range. Select NUBASE2026 or NUBASE2020 with version.',
     exposure: 'standard',
     zodSchema: NdsSearchSchema,
     handler: async (params) => {
       const dbPath = requireNdsDbPathFromEnv();
-      return searchNuclides(dbPath, params.property, params.min, params.max, params.Z_min, params.Z_max, params.limit);
+      return searchNuclides(dbPath, params.property, params.min, params.max, params.Z_min, params.Z_max, params.limit, params.version);
     },
   },
   {

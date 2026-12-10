@@ -1,12 +1,12 @@
 /**
- * AME2020 mass_1.mas20 parser.
+ * AME2020 and AME2026 atomic mass table parser.
  *
  * Fixed-width ASCII format.
  * Header: 36 lines (including ruler + column header).
  * Data starts at line 37.
  *
- * Fortran format:
- *   a1,i3,i5,i5,i5,1x,a3,a4,1x,f14.6,f12.6,f13.5,1x,f10.5,1x,a2,f13.5,f11.5,1x,i3,1x,f13.6,f12.6
+ * The AME2026 distribution retains the AME2020 format description in
+ * the file headers, but the data rows use narrower fields.
  *
  * # in place of decimal point → estimated value (is_estimated = 1).
  * * in place of value → not calculable (NULL).
@@ -30,6 +30,23 @@ export interface AmeMassRow {
 
 const AME_MASS_HEADER_LINES = 36;
 
+export type AmeEdition = 2020 | 2026;
+
+const MASS_COLUMNS = {
+  2020: {
+    massExcess: [28, 42], massExcessUnc: [42, 54],
+    bindingPerA: [54, 67], bindingPerAUnc: [68, 78],
+    betaDecay: [81, 94], betaDecayUnc: [94, 105],
+    atomicMassInt: [106, 109], atomicMassFrac: [110, 123], atomicMassUnc: [123, 135],
+  },
+  2026: {
+    massExcess: [28, 41], massExcessUnc: [41, 53],
+    bindingPerA: [53, 64], bindingPerAUnc: [64, 73],
+    betaDecay: [75, 86], betaDecayUnc: [86, 95],
+    atomicMassInt: [96, 99], atomicMassFrac: [100, 112], atomicMassUnc: [112, 123],
+  },
+} as const;
+
 function parseAmeValue(raw: string): { value: number | null; estimated: boolean } {
   const s = raw.trim();
   if (s === '' || s === '*' || s.includes('*')) {
@@ -44,38 +61,14 @@ function parseAmeValue(raw: string): { value: number | null; estimated: boolean 
   return { value: n, estimated };
 }
 
-export function parseAmeMasses(content: string): AmeMassRow[] {
+export function parseAmeMasses(content: string, edition: AmeEdition = 2020): AmeMassRow[] {
   const lines = content.split('\n');
   const rows: AmeMassRow[] = [];
+  const columns = MASS_COLUMNS[edition];
 
   for (let i = AME_MASS_HEADER_LINES; i < lines.length; i++) {
     const line = lines[i]!;
     if (line.trim().length === 0) continue;
-
-    // Fixed-width column extraction (1-indexed positions from Fortran format)
-    // col 1: cc (a1)
-    // col 2-4: N-Z (i3)
-    // col 5-9: N (i5)
-    // col 10-14: Z (i5)
-    // col 15-19: A (i5)
-    // col 20: space
-    // col 21-23: element (a3)
-    // col 24-27: origin (a4)
-    // col 28: space
-    // col 29-42: mass excess (f14.6)
-    // col 43-54: mass excess unc (f12.6)
-    // col 55-67: binding energy/A (f13.5)
-    // col 68: space
-    // col 69-78: binding energy/A unc (f10.5)
-    // col 79: space
-    // col 80-81: B- flag (a2)
-    // col 82-94: beta-decay energy (f13.5)
-    // col 95-105: beta-decay energy unc (f11.5)
-    // col 106: space
-    // col 107-109: atomic mass int (i3)
-    // col 110: space
-    // col 111-123: atomic mass frac (f13.6)
-    // col 124-135: atomic mass unc (f12.6)
 
     const N = parseInt(line.substring(4, 9).trim(), 10);
     const Z = parseInt(line.substring(9, 14).trim(), 10);
@@ -84,17 +77,18 @@ export function parseAmeMasses(content: string): AmeMassRow[] {
 
     if (isNaN(Z) || isNaN(A) || isNaN(N)) continue;
 
-    const massExcess = parseAmeValue(line.substring(28, 42));
-    const massExcessUnc = parseAmeValue(line.substring(42, 54));
-    const bePerA = parseAmeValue(line.substring(54, 67));
-    const bePerAUnc = parseAmeValue(line.substring(68, 78));
-    const betaDecay = parseAmeValue(line.substring(81, 94));
-    const betaDecayUnc = parseAmeValue(line.substring(94, 105));
+    const readValue = ([start, end]: readonly [number, number]) => parseAmeValue(line.substring(start, end));
+    const massExcess = readValue(columns.massExcess);
+    const massExcessUnc = readValue(columns.massExcessUnc);
+    const bePerA = readValue(columns.bindingPerA);
+    const bePerAUnc = readValue(columns.bindingPerAUnc);
+    const betaDecay = readValue(columns.betaDecay);
+    const betaDecayUnc = readValue(columns.betaDecayUnc);
 
-    // Atomic mass: integer part (col 107-109) + fractional part (col 111-123)
-    const atomicMassIntStr = line.substring(106, 109).trim();
-    const atomicMassFrac = parseAmeValue(line.substring(110, 123));
-    const atomicMassUnc = parseAmeValue(line.substring(123, 135));
+    const [atomicMassIntStart, atomicMassIntEnd] = columns.atomicMassInt;
+    const atomicMassIntStr = line.substring(atomicMassIntStart, atomicMassIntEnd).trim();
+    const atomicMassFrac = readValue(columns.atomicMassFrac);
+    const atomicMassUnc = readValue(columns.atomicMassUnc);
 
     let atomicMassMicroU: number | null = null;
     if (atomicMassIntStr && atomicMassFrac.value !== null) {
@@ -130,11 +124,7 @@ export function parseAmeMasses(content: string): AmeMassRow[] {
 }
 
 /**
- * AME2020 rct1.mas20 parser — S(2n), S(2p), Q(α), Q(2β⁻), Q(εp), Q(β⁻n)
- *
- * Fortran format: a1,i3,1x,a3,i3,1x,6(f12.4,f10.4)
- *
- * Header: 35 lines.
+ * AME reaction-energy table 1 — S(2n), S(2p), Q(α), Q(2β⁻), Q(εp), Q(β⁻n).
  */
 
 export interface AmeRct1Row {
@@ -149,38 +139,41 @@ export interface AmeRct1Row {
   Qbn_keV: number | null; Qbn_unc_keV: number | null;
 }
 
-const RCT_HEADER_LINES = 35;
+const RCT_COLUMNS = {
+  2020: { valueWidth: 12, uncertaintyWidth: 10 },
+  2026: { valueWidth: 10, uncertaintyWidth: 8 },
+};
 
-function parseRctLine(line: string): { A: number; element: string; Z: number; values: Array<{ val: number | null; unc: number | null }> } | null {
-  if (line.trim().length === 0) return null;
-
-  const A = parseInt(line.substring(1, 4).trim(), 10);
+function parseRctLine(line: string, edition: AmeEdition): { A: number; element: string; Z: number; values: Array<{ val: number | null; unc: number | null }> } | null {
+  const massNumber = line.substring(1, 4).trim();
   const element = line.substring(5, 8).trim();
-  const Z = parseInt(line.substring(8, 11).trim(), 10);
+  const atomicNumber = line.substring(8, 11).trim();
 
-  if (isNaN(A) || isNaN(Z) || !element) return null;
+  if (!/^\d+$/.test(massNumber) || !/^\d+$/.test(atomicNumber) || !element) return null;
 
   const values: Array<{ val: number | null; unc: number | null }> = [];
-  // 6 pairs of (f12.4, f10.4) starting at col 13 (1-indexed) = 0-indexed 12
+  const { valueWidth, uncertaintyWidth } = RCT_COLUMNS[edition];
   let offset = 12;
   for (let j = 0; j < 6; j++) {
-    const valStr = line.substring(offset, offset + 12);
-    const uncStr = line.substring(offset + 12, offset + 22);
+    const uncertaintyStart = offset + valueWidth;
+    const pairEnd = uncertaintyStart + uncertaintyWidth;
+    const valStr = line.substring(offset, uncertaintyStart);
+    const uncStr = line.substring(uncertaintyStart, pairEnd);
     const v = parseAmeValue(valStr);
     const u = parseAmeValue(uncStr);
     values.push({ val: v.value, unc: u.value });
-    offset += 22;
+    offset = pairEnd;
   }
 
-  return { A, element, Z, values };
+  return { A: Number(massNumber), element, Z: Number(atomicNumber), values };
 }
 
-export function parseAmeRct1(content: string): AmeRct1Row[] {
+export function parseAmeRct1(content: string, edition: AmeEdition = 2020): AmeRct1Row[] {
   const lines = content.split('\n');
   const rows: AmeRct1Row[] = [];
 
-  for (let i = RCT_HEADER_LINES; i < lines.length; i++) {
-    const parsed = parseRctLine(lines[i]!);
+  for (const line of lines) {
+    const parsed = parseRctLine(line, edition);
     if (!parsed) continue;
 
     rows.push({
@@ -200,10 +193,7 @@ export function parseAmeRct1(content: string): AmeRct1Row[] {
 }
 
 /**
- * AME2020 rct2_1.mas20 parser — S(n), S(p), Q(4β⁻), Q(d,α), Q(p,α), Q(n,α)
- *
- * Same Fortran format as rct1.
- * Header varies slightly; we scan for the ruler line.
+ * AME reaction-energy table 2 — S(n), S(p), Q(4β⁻), Q(d,α), Q(p,α), Q(n,α).
  */
 
 export interface AmeRct2Row {
@@ -218,31 +208,12 @@ export interface AmeRct2Row {
   Qna_keV: number | null; Qna_unc_keV: number | null;
 }
 
-function findRctDataStart(lines: string[]): number {
-  for (let i = 0; i < Math.min(lines.length, 50); i++) {
-    if (lines[i]!.startsWith('....+')) return i + 1;
-  }
-  return RCT_HEADER_LINES;
-}
-
-export function parseAmeRct2(content: string): AmeRct2Row[] {
+export function parseAmeRct2(content: string, edition: AmeEdition = 2020): AmeRct2Row[] {
   const lines = content.split('\n');
-  const dataStart = findRctDataStart(lines);
   const rows: AmeRct2Row[] = [];
 
-  // Skip column header lines after ruler (typically 4-5 lines)
-  let start = dataStart;
-  for (let i = dataStart; i < Math.min(lines.length, dataStart + 10); i++) {
-    const line = lines[i]!;
-    // Data lines have A in col 2-4; header lines have text like "1 A  elt  Z"
-    if (line.length > 11 && !isNaN(parseInt(line.substring(8, 11).trim(), 10))) {
-      start = i;
-      break;
-    }
-  }
-
-  for (let i = start; i < lines.length; i++) {
-    const parsed = parseRctLine(lines[i]!);
+  for (const line of lines) {
+    const parsed = parseRctLine(line, edition);
     if (!parsed) continue;
 
     rows.push({

@@ -8,13 +8,15 @@ Main DB (`nds.sqlite`, auto-downloaded):
 
 | Source | Tables | Content |
 |--------|--------|---------|
-| AME2020 | `ame_masses`, `ame_reactions` | Mass excess, binding energy, separation energies, Q-values |
-| NUBASE2020 | `nubase` | Half-life, spin/parity, decay modes, isomers |
+| AME (active edition) | `ame_masses`, `ame_reactions` | Mass excess, binding energy, separation energies, Q-values |
+| NUBASE (active edition) | `nubase` | Half-life, spin/parity, decay modes, isomers |
 | IAEA charge radii | `charge_radii` | RMS charge radii (Angeli & Marinova / IAEA-2024 compilation) |
 | Li et al. 2021 | `laser_radii`, `laser_radii_refs` | Laser spectroscopy charge radii (21 elements, 257 isotopes) |
 | ENSDF | `ensdf_datasets`, `ensdf_levels`, `ensdf_gammas`, `ensdf_decay_feedings`, `ensdf_references` | Nuclear structure: levels, gamma transitions, beta/EC decay feedings, NSR bibliography |
 | TUNL | `tunl_levels` | Light-nuclei energy levels (A=4–20, 59 nuclides, 2512 levels): resonance widths + width_relation, isospin, decay modes, table_label provenance |
 | CODATA 2022 | `codata_constants`, `codata_meta` | Fundamental constants (value/uncertainty/unit, exact/truncated flags) |
+
+A dual-edition main database uses AME2026 and NUBASE2026 by default. The `_2020` tables retain the previous editions. See [DATABASE.md](DATABASE.md).
 
 Optional DBs (auto-downloaded on first tool call unless `NDS_*_DB_PATH` is set):
 

@@ -1,5 +1,5 @@
 /**
- * NUBASE2020 parser (nubase_4.mas20).
+ * NUBASE2020 (nubase_4.mas20) and NUBASE2026 (nubase.mas26) parser.
  *
  * Format documented in file header:
  *   col 1-3:   AAA (mass number)
